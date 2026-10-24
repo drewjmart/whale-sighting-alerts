@@ -115,6 +115,18 @@ SOURCES = [
         # so this just means more non-matching entries get scanned and
         # discarded per run.
         "url": "https://westseattleblog.com/feed/",
+        # Title-only matching (2026-10-24). This is a general-news feed, so
+        # any body text can mention a keyword incidentally -- obituaries,
+        # lawsuits ("breach of contract"), school fundraisers ("podiumed"),
+        # daily event roundups ("a whale of a tale", "Orca Half"), habitat
+        # posts naming Southern Resident Orcas as background. Across the
+        # whole log, every REAL sighting alert had the keyword in its title
+        # ("ORCAS: ...", "WHALE SIGHTING: ...") and 6 of 7 false alerts had
+        # it only in the body, so phrase-by-phrase patching kept losing.
+        # Body-only matches are still logged as "suppressed" (never silent),
+        # so a real sighting missed this way would show up in the log.
+        # Set to False to restore full title+body matching.
+        "title_only": True,
         # Old, unreliable source -- kept for reference:
         # "url": "https://westseattleblog.com/category/whales/feed/",
     },
@@ -449,13 +461,20 @@ def check_rss(source: dict, seen: set, source_health: dict) -> list[dict]:
             url   = entry.get("link", "")
             title = entry.get("title", "")
             body  = entry.get("summary", "") + " " + entry.get("content", [{"value": ""}])[0].get("value", "")
-            text  = title + " " + body
+            title_only = source.get("title_only", False)
+            text  = title if title_only else title + " " + body
             if url and url not in seen and matches_keywords(text):
                 # Strip HTML tags from snippet
                 snippet = BeautifulSoup(body[:300], "html.parser").get_text()[:200].strip()
                 alerts.append({"source": source["name"], "url": url, "title": title, "snippet": snippet})
                 seen.add(url)
                 print(f"  🐋 [{source['name']}] {title[:80]}")
+            elif title_only and url and url not in seen and matches_keywords(body):
+                # Keyword only in the body: don't alert, but never silently --
+                # logged once (added to seen) so a real sighting missed by
+                # title-only matching would be visible in the log.
+                seen.add(url)
+                print(f"  ·  [{source['name']}] suppressed (keyword only in body): {title[:80]}")
         # Reached the end without an exception -- fetch+parse succeeded, whether
         # or not anything matched a keyword. That's what "healthy" means here.
         record_source_success(source_health, source["name"])
