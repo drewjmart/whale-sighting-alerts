@@ -21,13 +21,15 @@ GMAIL USERS: Use an App Password, not your real password.
 """
 
 import argparse
+import html
 import json
+import math
 import os
 import re
 import smtplib
 import ssl
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -104,6 +106,14 @@ SEATTLE_TZ = ZoneInfo(SEATTLE.timezone)
 # ── SOURCES ───────────────────────────────────────────────────────────────────
 
 SOURCES = [
+    # Raw observer reports (Orca Network, Whale Alert and others), usually
+    # available minutes after the sighting -- a blog post about the same
+    # animals can follow hours later.
+    {
+        "name": "Sighting reports",
+        "type": "acartia",
+        "url": "https://acartia.io/api/v1/sightings/current",
+    },
     {
         "name": "West Seattle Blog",
         "type": "rss",
@@ -147,6 +157,13 @@ SOURCES = [
     #     "selector": ".blog-item-title a, h2.blog-item-title, .entry-title a",
     # },
 ]
+
+# Sighting reports: which ones are worth an alert.
+ALERT_CENTER = (SEATTLE.latitude, SEATTLE.longitude)
+ALERT_RADIUS_MILES = 8.0      # Alki, Emma Schmitz, Lincoln Park and the water off them
+MAX_REPORT_AGE_MINUTES = 90   # older than this, the animals have moved on
+COOLDOWN_MINUTES = 20         # per species: follow-ups are batched, not one message each
+_WHALE_TYPES = ("orca", "whale", "humpback", "minke")  # porpoise and dolphin left out
 
 # ── HELPERS ───────────────────────────────────────────────────────────────────
 
@@ -508,6 +525,83 @@ def check_scrape(source: dict, seen: set, source_health: dict) -> list[dict]:
     return alerts
 
 
+def _report_time(value: str) -> datetime:
+    """Acartia's 'created' is UTC, mostly "YYYY-MM-DD HH:MM:SS" and now and
+    then a JavaScript Date string."""
+    try:
+        return datetime.strptime(value, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except ValueError:
+        return datetime.strptime(value.split(" (")[0], "%a %b %d %Y %H:%M:%S GMT%z")
+
+
+def _miles_and_direction(lat: float, lon: float) -> tuple[float, str]:
+    north = (lat - ALERT_CENTER[0]) * 69.05
+    east = (lon - ALERT_CENTER[1]) * 69.05 * math.cos(math.radians(ALERT_CENTER[0]))
+    bearing = math.degrees(math.atan2(east, north)) % 360
+    compass = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")[int((bearing + 22.5) // 45) % 8]
+    return math.hypot(north, east), compass
+
+
+def check_acartia(source: dict, state: dict, source_health: dict, now: datetime | None = None) -> list[dict]:
+    """One alert per species with new nearby reports: the latest position and
+    what the observer said. Reports held back by the cooldown are not marked
+    seen, so they are included next time."""
+    now = now or datetime.now(timezone.utc)
+    try:
+        resp = requests.get(source["url"], headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+        records = resp.json()
+        if not isinstance(records, list):
+            raise ValueError("expected a list of reports")
+    except Exception as exc:
+        print(f"  ⚠  {source['name']} error: {exc}")
+        return []
+    record_source_success(source_health, source["name"])
+
+    seen = state.setdefault("reports_seen", [])
+    known = set(seen)
+    last_alert = state.setdefault("last_report_alert", {})
+    fresh: dict[str, list] = {}
+    for record in records:
+        try:
+            key = record["entry_id"]
+            species = str(record["type"])
+            lat, lon = float(record["latitude"]), float(record["longitude"])
+            when = _report_time(record["created"])
+        except (KeyError, TypeError, ValueError):
+            continue  # one malformed report must not sink the rest
+        if key in known or not any(w in species.lower() for w in _WHALE_TYPES):
+            continue
+        miles, compass = _miles_and_direction(lat, lon)
+        if miles > ALERT_RADIUS_MILES or now - when > timedelta(minutes=MAX_REPORT_AGE_MINUTES):
+            continue
+        group = "Orca" if "orca" in species.lower() else species
+        fresh.setdefault(group, []).append((when, key, lat, lon, miles, compass, record))
+
+    alerts = []
+    for group, reports in fresh.items():
+        previous = last_alert.get(group)
+        if previous and now - datetime.fromisoformat(previous) < timedelta(minutes=COOLDOWN_MINUTES):
+            continue
+        reports.sort(key=lambda r: r[:2])
+        when, _, lat, lon, miles, compass, record = reports[-1]
+        local = when.astimezone(SEATTLE_TZ).strftime("%I:%M %p").lstrip("0")
+        comment = re.sub(r"<[^>]+>|\s+", " ", record.get("data_source_comments") or "").strip()
+        more = f" (+{len(reports) - 1} earlier report(s))" if len(reports) > 1 else ""
+        title = f"{group} {miles:.1f} mi {compass} of central West Seattle at {local}"
+        alerts.append({
+            "source": source["name"],
+            "url": f"https://www.google.com/maps?q={lat:.5f},{lon:.5f}",
+            "title": title,
+            "snippet": html.escape(f"{comment[:200]}{more}"),
+        })
+        seen.extend(r[1] for r in reports)
+        last_alert[group] = now.isoformat()
+        print(f"  🐋 [{source['name']}] {title}")
+    del seen[:-2000]
+    return alerts
+
+
 # ── MAIN ──────────────────────────────────────────────────────────────────────
 
 def is_daylight() -> bool:
@@ -561,6 +655,9 @@ def main() -> None:
             alerts += check_rss(source, seen, source_health)
         elif source["type"] == "scrape":
             alerts += check_scrape(source, seen, source_health)
+        elif source["type"] == "acartia":
+            # --test must neither read nor write the real "already alerted" list
+            alerts += check_acartia(source, {} if args.test else state, source_health)
 
     if args.test:
         alerts = alerts[:3]
